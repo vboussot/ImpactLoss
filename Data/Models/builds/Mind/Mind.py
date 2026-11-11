@@ -91,10 +91,10 @@ class Mind3D(torch.nn.Module):
         given = _given(norms)
         mind_var_mean = mind_var.mean() if len(given) == 0 else given[0][0, 0].to(mind_var.dtype)
         mind_var = torch.clamp(mind_var, mind_var_mean * 0.001, mind_var_mean * 1000)
-        # A batch of constant patches has mind_var_mean = 0, so both bounds are 0 and 0/0 = NaN.
-        # The floor is the lower bound a whole image of mean variance 1e-3 already imposes on
-        # its flat patches; such a patch yields the flat descriptor exp(0) = 1 instead.
-        mind_var = torch.clamp(mind_var, min=1e-6)
+        # A batch of constant patches has mind_var_mean = 0, so both bounds are 0 and 0/0 = NaN:
+        # there the variance is taken as 1 and the descriptor is the flat exp(0) = 1. Anywhere
+        # else it is left as MIND-SSC clamps it, whatever the image's range.
+        mind_var = torch.where(mind_var > 0, mind_var, torch.ones_like(mind_var))
         mind /= mind_var
         mind = torch.exp(-mind)
         return [mind]
@@ -172,10 +172,10 @@ class Mind2D(nn.Module):
         given = _given(norms)
         mind_var_mean = mind_var.mean() if len(given) == 0 else given[0][0, 0].to(mind_var.dtype)
         mind_var = torch.clamp(mind_var, mind_var_mean * 0.001, mind_var_mean * 1000)
-        # A batch of constant patches has mind_var_mean = 0, so both bounds are 0 and 0/0 = NaN.
-        # The floor is the lower bound a whole image of mean variance 1e-3 already imposes on
-        # its flat patches; such a patch yields the flat descriptor exp(0) = 1 instead.
-        mind_var = torch.clamp(mind_var, min=1e-6)
+        # A batch of constant patches has mind_var_mean = 0, so both bounds are 0 and 0/0 = NaN:
+        # there the variance is taken as 1 and the descriptor is the flat exp(0) = 1. Anywhere
+        # else it is left as MIND-SSC clamps it, whatever the image's range.
+        mind_var = torch.where(mind_var > 0, mind_var, torch.ones_like(mind_var))
         mind /= mind_var
         mind = torch.exp(-mind)
         return [mind]
