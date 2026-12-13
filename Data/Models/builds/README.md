@@ -39,3 +39,10 @@ channels, each layer's receptive field and the multiple its input takes.
    `--size 48 32 64 --check 32 64 80` for `Anatomix/Anatomix.pt` and `--size 128 128 128 --check 128 128 128
    --largest 160` for `Anatomix/AnatomixDevViT.pt`. It reads each model's dimension and channels from `models.json`.
 3. `models.json`: `python ONNX/models_json.py onnx-out > models.json`.
+
+### LPIPS
+
+`LPIPS/export_lpips.py` exports the `lpips` package's network (`net="alex"`, v0.1) to `LPIPS/LPIPS_alex.onnx`, its
+`.onnx.data` and `.json`: two images in [-1, 1] in, their distance out, checked against the package before it is
+written (`pip install lpips==0.1.4`).
+
