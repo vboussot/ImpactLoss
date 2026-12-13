@@ -42,7 +42,8 @@ channels, each layer's receptive field and the multiple its input takes.
 
 ### LPIPS
 
-`LPIPS/export_lpips.py` exports the `lpips` package's network (`net="alex"`, v0.1) to `LPIPS/LPIPS_alex.onnx`, its
-`.onnx.data` and `.json`: two images in [-1, 1] in, their distance out, checked against the package before it is
-written (`pip install lpips==0.1.4`).
+`LPIPS/export_lpips.py` exports the `lpips` package's networks (`net="alex"`, `"vgg"` and `"squeeze"`, v0.1) to
+`LPIPS/LPIPS_<net>.onnx`, its `.onnx.data` and `.json`: two images in [-1, 1] in, their distance out, checked against
+the package before it is written (`pip install lpips==0.1.4`). It exports all three, or the networks named after the
+output folder.
 
