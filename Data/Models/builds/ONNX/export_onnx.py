@@ -3,6 +3,7 @@
     python export_onnx.py TS/M291.pt                      # -> onnx-out/TS/M291.onnx, .onnx.data and .json
     python export_onnx.py Anatomix/Anatomix.pt --size 48 32 64
     python export_onnx.py Dino/DinoV2_Small_PatchTokens.pt --revision b0a0f9f4e75e9f768277e7e2bdcc79b08cb9fd0b
+    python export_onnx.py SAM2.1/SAM2.1_Small.pt --named   # weights named by the .pt's state_dict
 
 The export reads the TorchScript itself, whatever the network, rather than rebuilding it:
     1. the .pt is frozen, its parameters kept as attributes, and called as forward(x, nb_layers, stats) with
@@ -20,6 +21,9 @@ The export reads the TorchScript itself, whatever the network, rather than rebui
     4. the TorchScript ONNX exporter writes the graph, opset 18, its sizes computed in the graph (Shape, Gather,
        Slice), and ONNX Runtime's basic optimisation folds its constants. The initializers past 1 KiB go to
        <model>.onnx.data beside the graph, ONNX's external data: a reader fetches the graph, then the bytes it needs.
+       With --named, each floating-point weight is instead an initializer named by its path in the .pt's state_dict,
+       which nothing folds, so that a checkpoint of other weights for the same network (ImpactSynth's metric-tuned
+       SAM 2.1) binds to the graph by name.
 
 The export input decides the branches that depend on the size: the default is a size no stage divides, so that the
 graph keeps the general branch (DINOv2 resizes its input, SAM 2.1 pads its windows), which holds at every size. A model
@@ -84,6 +88,7 @@ from pathlib import Path
 
 import onnx
 import onnxruntime as ort
+from onnx import numpy_helper
 import torch
 from huggingface_hub import hf_hub_download
 from konfai.export import receptive_fields
@@ -288,13 +293,25 @@ class Folded:
                 stack.append(operand.node())
         return None
 
-    def function(self, dtypes):
-        """A function of (x, stats) returning the layers as float32, the module's attributes as constants."""
+    def function(self, dtypes, named=False):
+        """A function of (x, stats) returning the layers as float32, the module's attributes as constants; with
+        `named`, of (x, stats, *weights), each floating-point tensor attribute an input of its own, its dotted path
+        and value in self.weights, which _write makes an initializer of that name."""
         graph = self.graph.copy()
+        self.weights, inputs = [], {}
         for node in [n for n in graph.nodes() if n.kind() == "prim::GetAttr"]:
             if not isinstance(node.output().type(), torch._C.ClassType):
-                value = functools.reduce(getattr, _attribute(node.output()).split("."), self.module)
+                path = _attribute(node.output())
+                value = functools.reduce(getattr, path.split("."), self.module)
                 value = value.detach() if isinstance(value, torch.Tensor) else value
+                if named and isinstance(value, torch.Tensor) and value.is_floating_point() and value.dim() > 0:
+                    if path not in inputs:
+                        inputs[path] = graph.addInput(path.replace(".", "_"))
+                        # its shape: the exporter hands a convolution a bias of known rank, adds one of unknown
+                        inputs[path].setType(torch._C.TensorType.create_from_tensor(value))
+                        self.weights.append((path, value))
+                    node.output().replaceAllUsesWith(inputs[path])
+                    continue
                 node.output().replaceAllUsesWith(_constant(graph, value, node))
         torch._C._jit_pass_dce(graph)
         graph.eraseInput(0)
@@ -398,30 +415,41 @@ def _bicubic(g, image, size, align_corners, scales):
     )
 
 
-def _write(function, x, stats, names, target):
-    """The graph at `target`: whether it reads stats, and its operators."""
+def _write(function, x, stats, names, target, weights=()):
+    """The graph at `target`: whether it reads stats, and its operators. `weights`, the (path, value) of each input
+    past stats, become initializers of those names, and nothing folds them (a Linear's transposed weight would take
+    another name)."""
     torch.onnx.register_custom_op_symbolic("aten::upsample_bicubic2d", _bicubic, 18)
     axes = {axis: f"axis_{axis}" for axis in range(2, x.dim())}
     with torch.no_grad(), tempfile.TemporaryDirectory() as scratch:
         raw = Path(scratch) / target.name
+        paths = [path for path, _ in weights]
         torch.onnx.export(
             function,
-            (x, stats),
+            (x, stats, *(value for _, value in weights)),
             str(raw),
             dynamo=False,
+            do_constant_folding=not weights,
             opset_version=18,
-            input_names=["x", "stats"],
+            input_names=["x", "stats", *paths],
             output_names=names,
             dynamic_axes={"x": axes} | {n: {a: f"{n}_{a}" for a in axes} for n in names},
         )
         graph = onnx.load(str(raw))
+        values = dict(weights)
+        for given in [i for i in graph.graph.input if i.name in values]:
+            graph.graph.input.remove(given)
+            graph.graph.initializer.append(numpy_helper.from_array(values[given.name].numpy(), given.name))
+        onnx.save(graph, str(raw))
         reads = "stats" in [i.name for i in graph.graph.input]
         if not reads:  # a model with fixed statistics: stats is still an input
             graph.graph.input.append(onnx.helper.make_tensor_value_info("stats", onnx.TensorProto.FLOAT, [4]))
             onnx.save(graph, str(raw))
         # The constants folded, as initializers.
         options = ort.SessionOptions()
-        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        options.graph_optimization_level = (
+            ort.GraphOptimizationLevel.ORT_DISABLE_ALL if weights else ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        )
         options.optimized_model_filepath = str(target)
         ort.InferenceSession(str(raw), options, providers=["CPUExecutionProvider"])
     # ONNX Runtime writes an import of each of its own domains: only the standard one stays.
@@ -429,6 +457,12 @@ def _write(function, x, stats, names, target):
     kept = [o for o in graph.opset_import if o.domain in ("", "ai.onnx")]
     del graph.opset_import[:]
     graph.opset_import.extend(kept)
+    if weights:  # a parameter the exporter reads off the module itself it names self.<path>
+        named = {i.name: i.name.removeprefix("self.") for i in graph.graph.initializer if i.name.startswith("self.")}
+        for initializer in graph.graph.initializer:
+            initializer.name = named.get(initializer.name, initializer.name)
+        for node in graph.graph.node:
+            node.input[:] = [named.get(name, name) for name in node.input]
     data = target.with_name(f"{target.name}.data")
     data.unlink(missing_ok=True)  # onnx appends to the file it names
     onnx.save(graph, str(target), save_as_external_data=True, location=data.name, size_threshold=1024)
@@ -584,7 +618,7 @@ def _ordered(norms, target, ts, size):
     return ordered
 
 
-def export(path, revision, out, size, check, largest, channels):
+def export(path, revision, out, size, check, largest, channels, named=False):
     ts = torch.jit.load(hf_hub_download(REPO, path, revision=revision), map_location="cpu").eval()
     x, stats = _inputs(size, 0)
     with torch.no_grad():
@@ -601,7 +635,8 @@ def export(path, revision, out, size, check, largest, channels):
 
     target = out / Path(path).with_suffix(".onnx")
     target.parent.mkdir(parents=True, exist_ok=True)
-    reads, ops = _write(folded.function([layer.dtype for layer in expected]), x, stats, names, target)
+    function = folded.function([layer.dtype for layer in expected], named)
+    reads, ops = _write(function, x, stats, names, target, folded.weights)
     session = _session(target)
     assert [i.name for i in session.get_inputs()] == ["x", "stats"] and [o.name for o in session.get_outputs()] == names
     gaps = _gaps(session, ts, depth, check, 1, differentiable)
@@ -676,6 +711,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "--largest", type=int, help="the largest side the sizes are measured up to (default: 64, 2-D 224)"
     )
+    parser.add_argument(
+        "--named",
+        action="store_true",
+        help="name each weight by its path in the .pt's state_dict, for a checkpoint of other weights to bind to",
+    )
     args = parser.parse_args()
     declared = json.loads(Path(hf_hub_download(REPO, "models.json", revision=args.revision)).read_text())[args.model]
     dims = len(args.size) if args.size else int(declared["dimension"])
@@ -683,4 +723,4 @@ if __name__ == "__main__":
     check = tuple(args.check or ((40, 56, 72) if dims == 3 else (256, 320)))
     torch.set_num_threads(8)
     largest = args.largest or (64 if dims == 3 else 224)
-    export(args.model, args.revision, args.out, size, check, largest, int(declared["numberofchannels"]))
+    export(args.model, args.revision, args.out, size, check, largest, int(declared["numberofchannels"]), args.named)
