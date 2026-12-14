@@ -26,7 +26,7 @@ MODELS["TS"]="M258.pt M291.pt M292.pt M293.pt M294.pt M295.pt M297.pt M298.pt M7
 
 # ONNX exports (builds/ONNX/export_onnx.py), downloaded with --onnx
 declare -A ONNX
-ONNX["TS"]="M291_depth2.onnx M291_depth2.json M730_depth2.onnx M730_depth2.json M730_depth7.onnx M730_depth7.json M730_depth8.onnx M730_depth8.json"
+ONNX["TS"]="M291_depth2.onnx M291_depth2.json M730.onnx M730.onnx.data M730.json"
 ONNX["Anatomix"]="Anatomix_depth1.onnx Anatomix_depth1.json"
 
 if [ "$1" = "--onnx" ]; then
