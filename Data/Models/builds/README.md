@@ -28,7 +28,7 @@ It reads each layer's receptive field with `receptive_fields(..., handed=)` of `
 KonfAI 1.9.0: until the next release, install KonfAI from its `main` branch.
 
 `ONNX/models_json.py` writes the repository's `models.json` from that metadata: per model, its dimension, its
-channels, each layer's receptive field and the multiple its input takes.
+channels, each layer's receptive field, and the multiple and the minimum size its input takes.
 
 ### Rebuilding the repository
 
