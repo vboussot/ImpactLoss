@@ -23,6 +23,24 @@ def _given(norms: list[torch.Tensor] | None) -> list[torch.Tensor]:
     return given
 
 
+def _pair_differences(x: torch.Tensor, pairs: list[list[int]], dilation: int) -> torch.Tensor:
+    """For each pair of positions of a 3-wide neighbourhood (the first's, then the second's), ``x`` ({N, 1, ...},
+    padded by ``dilation``) at the first minus ``x`` at the second: {N, pairs, ...}.
+
+    Read by position, not by two convolutions of zeros and ones: on a GPU, PyTorch rounds a convolution's input to
+    TF32 (10 bits), and the difference of two close values lost most of its digits."""
+    dim = x.dim() - 2
+    differences: list[torch.Tensor] = []
+    for pair in pairs:
+        first, second = x, x
+        for d in range(dim):
+            size = x.size(2 + d) - 2 * dilation
+            first = first.narrow(2 + d, pair[d] * dilation, size)
+            second = second.narrow(2 + d, pair[dim + d] * dilation, size)
+        differences.append(first - second)
+    return torch.cat(differences, 1)
+
+
 def pdist_squared3D(x):
     xx = (x**2).sum(dim=1).unsqueeze(2)
     yy = xx.permute(0, 2, 1)
@@ -49,16 +67,7 @@ class Mind3D(torch.nn.Module):
         idx_shift1 = six_neighbourhood.unsqueeze(1).repeat(1,6,1).view(-1,3)[mask,:]
         idx_shift2 = six_neighbourhood.unsqueeze(0).repeat(6,1,1).view(-1,3)[mask,:]
         
-        mshift1 = torch.zeros(12, 1, 3, 3, 3)
-        mshift1.view(-1)[torch.arange(12) * 27 + idx_shift1[:,0] * 9 + idx_shift1[:, 1] * 3 + idx_shift1[:, 2]] = 1
-        mshift2 = torch.zeros(12, 1, 3, 3, 3)
-        mshift2.view(-1)[torch.arange(12) * 27 + idx_shift2[:,0] * 9 + idx_shift2[:, 1] * 3 + idx_shift2[:, 2]] = 1
-
-        self.conv1 = nn.Conv3d(1, 12, kernel_size=3, stride=1, padding=0, bias=False, dilation=dilation, groups=1)
-        self.conv2 = nn.Conv3d(1, 12, kernel_size=3, stride=1, padding=0, bias=False, dilation=dilation, groups=1)
-
-        self.conv1.weight = nn.Parameter(mshift1, requires_grad=False)
-        self.conv2.weight = nn.Parameter(mshift2, requires_grad=False)
+        self.pairs = torch.cat((idx_shift1, idx_shift2), 1).tolist()
 
         self.rpad1 = nn.ReplicationPad3d(self.dilation)
         self.rpad2 = nn.ReplicationPad3d(self.radius)
@@ -67,9 +76,7 @@ class Mind3D(torch.nn.Module):
     def _variance(self, x: torch.Tensor, stats: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x = self.normalize(x, stats)
         ssd = F.avg_pool3d(
-            self.rpad2(
-                (self.conv1(self.rpad1(x)) - self.conv2(self.rpad1(x))) ** 2
-            ),
+            self.rpad2(_pair_differences(self.rpad1(x), self.pairs, self.dilation) ** 2),
             self.radius * 2 + 1, stride=1
         )  
         mind = ssd - torch.min(ssd, dim=1, keepdim=True)[0]
@@ -127,20 +134,7 @@ class Mind2D(nn.Module):
 
         idx_shift1 = cross_neigh.unsqueeze(1).repeat(1, 4, 1).view(-1, 2)[mask, :]
         idx_shift2 = cross_neigh.unsqueeze(0).repeat(4, 1, 1).view(-1, 2)[mask, :]
-        num_pairs = idx_shift1.shape[0]
-
-        mshift1 = torch.zeros(num_pairs, 1, 3, 3)
-        mshift2 = torch.zeros(num_pairs, 1, 3, 3)
-        mshift1.view(-1)[torch.arange(num_pairs) * 9 + idx_shift1[:, 0] * 3 + idx_shift1[:, 1]] = 1
-        mshift2.view(-1)[torch.arange(num_pairs) * 9 + idx_shift2[:, 0] * 3 + idx_shift2[:, 1]] = 1
-
-        self.conv1 = nn.Conv2d(1, num_pairs, kernel_size=3, stride=1, padding=0,
-                               bias=False, dilation=dilation, groups=1)
-        self.conv2 = nn.Conv2d(1, num_pairs, kernel_size=3, stride=1, padding=0,
-                               bias=False, dilation=dilation, groups=1)
-
-        self.conv1.weight = nn.Parameter(mshift1, requires_grad=False)
-        self.conv2.weight = nn.Parameter(mshift2, requires_grad=False)
+        self.pairs = torch.cat((idx_shift1, idx_shift2), 1).tolist()
 
         self.rpad1 = nn.ReplicationPad2d(dilation)
         self.rpad2 = nn.ReplicationPad2d(radius)
@@ -149,7 +143,7 @@ class Mind2D(nn.Module):
     def _variance(self, x: torch.Tensor, stats: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x = self.normalize(x, stats)
         ssd = F.avg_pool2d(
-            self.rpad2((self.conv1(self.rpad1(x)) - self.conv2(self.rpad1(x))) ** 2),
+            self.rpad2(_pair_differences(self.rpad1(x), self.pairs, self.dilation) ** 2),
             self.radius * 2 + 1,
             stride=1
         )
